@@ -423,6 +423,131 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     )
 
 
+# (hidden, intermediate, experts, top-k, SwiGLU limit). Each is a distinct
+# specialization. Never infer a layout from a model name or top-k alone.
+_EP8_LAYOUTS = {
+    "glm_moe_dsa": (6144, 2048, 256, 8, None),
+    "deepseek_v4": (4096, 2048, 256, 6, 10.0),
+    "qwen4_exp_text": (2560, 640, 512, 10, None),
+}
+
+
+def _supports_ep8_decode(moe, parallel) -> bool:
+    cfg = moe.config
+    layout = (
+        cfg.hidden_size,
+        cfg.moe_intermediate_size,
+        moe.experts.num_experts,
+        cfg.num_experts_per_tok,
+        moe.experts.moe_runner_config.swiglu_limit,
+    )
+    return (
+        _EP8_LAYOUTS.get(getattr(cfg, "model_type", None)) == layout
+        and parallel.attn_cp_size == 8
+        and parallel.tp_size == 8
+        and parallel.moe_ep_group.device_group.size() == 8
+        and _mega_moe_mma_type(moe.experts) == "mxf4xmxf4"
+        and not moe.num_fused_shared_experts
+        and getattr(moe, "mega_shared_l1_weights", None) is None
+        and not getattr(moe, "is_nextn", False)
+        and not getattr(moe.topk, "is_draft", False)
+    )
+
+
+def _load_ep8_decode():
+    try:
+        from deep_gemm.mega.ep8_decode import EP8Decode
+    except (ImportError, OSError):
+        return None
+    # An older Python module can coexist with an older native extension.
+    if not callable(getattr(EP8Decode, "supports_layout", None)):
+        return None
+    supported = getattr(EP8Decode, "supports_device", None)
+    return EP8Decode if supported is not None and supported() else None
+
+
+def _prepare_ep8_decode(modules) -> None:
+    if not _is_sail:
+        return
+    parallel = get_parallel()
+    if parallel.tp_size != 8 or parallel.attn_cp_size != 8:
+        return
+    ep = parallel.moe_ep_group
+    if ep.device_group.size() != 8:
+        return
+
+    enabled = envs.SGLANG_OPT_DEEPGEMM_EP8_DECODE.get()
+    factory = _load_ep8_decode() if enabled else None
+    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    sizes = tuple(n for n in (64, 128) if n <= cap)
+    indices = tuple(
+        i
+        for i, m in enumerate(modules)
+        if factory
+        and _supports_ep8_decode(m, parallel)
+        and factory.supports_layout(m.config.num_experts_per_tok)
+    )
+    # Include disabled ranks in the startup vote. A rank-local fallback after a
+    # peer has entered symmetric allocation would strand the peer. No votes on
+    # the forward path. The CPU group is also available before graph capture.
+    layouts = tuple(modules[i].config.num_experts_per_tok for i in indices)
+    local = (len(modules), indices, sizes, layouts)
+    votes = [None] * 8
+    torch.distributed.all_gather_object(votes, local, group=ep.cpu_group)
+    if not indices or not sizes or any(vote != local for vote in votes):
+        if enabled:
+            logger.warning(
+                "Keeping standard MegaMoE: EP8 extension, device, layer eligibility "
+                "or capacity unavailable or inconsistent across ranks"
+            )
+        return
+
+    eligible = [modules[i] for i in indices]
+    # Never suppress a failure after collective construction has begun.
+    by_topk = {
+        k: {n: factory(ep.device_group, n, topk=k) for n in sizes}
+        for k in sorted(set(layouts))
+    }
+    for moe in eligible:
+        moe._mega_ep8_plans = by_topk[moe.config.num_experts_per_tok]
+    logger.info(
+        "DeepGEMM EP8 decode ready for %d layers, graph sizes %s, top-k %s",
+        len(eligible),
+        sizes,
+        sorted(by_topk),
+    )
+
+
+def _ep8_decode_plan(moe, forward_batch, num_tokens, routing, eplb_load_row):
+    plans = getattr(moe, "_mega_ep8_plans", None)
+    if (
+        not plans
+        or num_tokens not in plans
+        or forward_batch is None
+        or not forward_batch.forward_mode.is_decode()
+        or not get_is_capture_mode()
+        or (routing is not None and routing.in_buffer)
+        or eplb_load_row is not None
+    ):
+        return None
+    from sglang.srt.layers.attention.graph_variants import DSA_DENSE, EP8_SHORT
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_capture_attention_variant,
+    )
+
+    # Freeze selection during capture. Graph replay needs no layer-local
+    # collectives, CPU reads of device lengths, or mutable step counters.
+    label = get_capture_attention_variant()
+    model = moe.config.model_type
+    if (
+        (model == "glm_moe_dsa" and label == DSA_DENSE)
+        or (model == "qwen4_exp_text" and label == EP8_SHORT)
+        or (model == "deepseek_v4" and label is None)
+    ):
+        return plans[num_tokens]
+    return None
+
+
 def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     """Allocate the MegaMoE symmetric buffers before the KV cache is sized, so the
     KV budget charges them like the weights rather than the runtime slack."""
@@ -431,12 +556,27 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
     buffers = {}
+    layers = []
     for module in model.modules():
         if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
             module.experts
         ):
             buf = _mega_moe_buffer(module)
             buffers[id(buf)] = buf
+            layers.append(module)
+        elif (
+            getattr(module, "_ppu_shared_expert_overlap", False)
+            and getattr(module, "_use_mega_moe", False)
+            and is_mega_moe_experts_ready(module.experts)
+        ):
+            layers.append(module)
+    if layers:
+        _prepare_ep8_decode(layers)
+        for layer in layers:
+            plans = getattr(layer, "_mega_ep8_plans", None)
+            if plans and layer.config.model_type == "qwen4_exp_text":
+                model._qwen_ep8_sizes = tuple(plans)
+                break
     if buffers:
         logger.info(
             "MegaMoE symmetric buffers resident before KV cache sizing: "
@@ -625,6 +765,11 @@ def _run_mega_routed(
             else float(moe.routed_scaling_factor)
         )
 
+    ep8_plan = (
+        _ep8_decode_plan(moe, forward_batch, num_tokens, routing, eplb_load_row)
+        if hidden_states.dtype == torch.bfloat16
+        else None
+    )
     return run_mega_routed_experts(
         moe.experts,
         hidden_states,
@@ -644,6 +789,7 @@ def _run_mega_routed(
         routing_in_buffer=routing is not None and routing.in_buffer,
         buf=buf,
         eplb_load_row=eplb_load_row,
+        ep8_plan=ep8_plan,
     )
 
 
@@ -687,6 +833,7 @@ def run_mega_routed_experts(
     routing_in_buffer: bool = False,
     buf: Optional[SymmBuffer] = None,
     eplb_load_row: Optional[torch.Tensor] = None,
+    ep8_plan=None,
 ) -> torch.Tensor:
     # Rows are this rank's tokens; the returned rows are fully combined.
     import deep_gemm
@@ -720,6 +867,15 @@ def run_mega_routed_experts(
         )
 
     topk_ids_dtype = torch.int64 if _is_sail else torch.int32
+    fused_routing = (
+        ep8_plan is not None
+        and top_k in (6, 10)
+        and top_k in getattr(ep8_plan, "fused_routing_topk", ())
+        and not routing_in_buffer
+        and isinstance(routed_scaling_factor, (float, int))
+    )
+    if fused_routing and topk_ids.dtype == torch.int32:
+        topk_ids_dtype = torch.int32
     if routing_in_buffer:
         assert (
             num_tokens > 0
@@ -756,8 +912,22 @@ def run_mega_routed_experts(
     jit_pre_dispatch = not _is_sail and mma_type in ("fp8xfp4", "fp8xfp8")
     if routed_scaling_factor != 1.0:
         assert not routing_in_buffer
-        if not jit_pre_dispatch:
+        if not jit_pre_dispatch and not fused_routing:
             topk_weights_in = topk_weights_in * routed_scaling_factor
+
+    if ep8_plan is not None:
+        # Apply the scale exactly once. The Top-6 and Top-10 dispatch kernels
+        # can prepare IDs and scaled weights directly from the router output.
+        kwargs = {"routing_scale": routed_scaling_factor} if fused_routing else {}
+        return ep8_plan(
+            hidden_states.contiguous(),
+            topk_ids_in.contiguous(),
+            topk_weights_in.contiguous(),
+            experts.mega_l1_weights,
+            experts.mega_l2_weights,
+            hidden_states.new_empty((num_tokens, hidden_size)),
+            **kwargs,
+        )
 
     if mma_type == SM80_INT8_MMA_TYPE:
         return run_sm80_mega_routed(

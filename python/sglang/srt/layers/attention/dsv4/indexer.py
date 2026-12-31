@@ -1162,6 +1162,21 @@ class C4IndexerBackendMixin:
                 request_slice=req_slice,
                 query_slice=query_slice,
             )
+            if is_sail() and envs.SGLANG_SAIL_V4_STABLE_C4.get():
+                from sglang.kernels.ops.attention.dsv4.sail_stable_c4 import (
+                    try_stable_c4,
+                )
+
+                if try_stable_c4(
+                    logits,
+                    row_starts,
+                    row_ends,
+                    core_metadata.page_table[token_start:token_end],
+                    core_metadata.c4_sparse_page_indices[token_start:token_end],
+                    indexer_metadata.compressed_page_size,
+                    None if raw_indices is None else raw_indices[token_start:token_end],
+                ):
+                    continue
             if logits.dtype == torch.bfloat16:
                 top_k_per_row_prefill_bf16(
                     logits,
@@ -1380,6 +1395,25 @@ class C4IndexerBackendMixin:
             topk_plan: Optional[torch.Tensor] = None,
         ) -> None:
             row_raw_indices = raw_indices[rows] if raw_indices is not None else None
+            if (
+                is_sail()
+                and envs.SGLANG_SAIL_V4_STABLE_C4.get()
+                and forward_batch.forward_mode.is_decode()
+            ):
+                from sglang.kernels.ops.attention.dsv4.sail_stable_c4 import (
+                    try_stable_c4,
+                )
+
+                if try_stable_c4(
+                    logits,
+                    None,
+                    c4_seq_lens[rows],
+                    page_table[rows],
+                    c4_sparse_page_indices[rows],
+                    indexer_metadata.compressed_page_size,
+                    row_raw_indices,
+                ):
+                    return
             if (
                 is_sail()
                 and logits.dtype == torch.bfloat16

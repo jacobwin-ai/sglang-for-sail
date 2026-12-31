@@ -463,6 +463,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and config.num_experts == 512
             and config.num_experts_per_tok == 10
         )
+        self.config = config
         self._mega_top_k = config.num_experts_per_tok + self.num_fused_shared_experts
         self._mega_intermediate_size = config.moe_intermediate_size
         self._mega_hidden_size = config.hidden_size
@@ -694,6 +695,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         # Same contract as _forward_deepep: combined rows, no TP all-reduce.
         from sglang.srt.layers.moe.mega_moe import (
+            _ep8_decode_plan,
             _mega_moe_mma_type,
             is_mega_moe_experts_ready,
             run_mega_routed_experts,
@@ -780,6 +782,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             intermediate_size=self._mega_intermediate_size,
             top_k=self._mega_top_k,
             num_tokens=num_tokens,
+            ep8_plan=(
+                _ep8_decode_plan(self, forward_batch, num_tokens, None, None)
+                if hidden_states.dtype == torch.bfloat16
+                else None
+            ),
         )
         if overlap:
             current_stream.wait_stream(self.alt_stream)

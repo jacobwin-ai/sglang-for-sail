@@ -81,3 +81,41 @@ python3 -m sglang.benchmark.serving \
   --random-input 128 \
   --random-output 128
 ```
+
+## Optional EP8 MegaMoE decode
+
+Set `SGLANG_OPT_DEEPGEMM_EP8_DECODE=1` to enable replicated decode on a
+single peer-accessible M890P node with TP8, EP8 and CP8. The default is off.
+Use the DeepGEMM runner, MXFP4 routed experts without fused shared experts
+and BF16 decode inputs. Install DeepGEMM-for-sail with
+`deep_gemm.mega.ep8_decode.EP8Decode.supports_layout` and its matching
+native extension.
+
+| Model | Hidden / intermediate | Experts / Top-K | SwiGLU limit | Eligible decode graphs |
+| --- | --- | --- | --- | --- |
+| GLM-5.3 | 6144 / 2048 | 256 / 8 | None | Dense DSA |
+| DeepSeek-V4-Flash | 4096 / 2048 | 256 / 6 | 10 | Default decode |
+| Qwen3.8-Flash-Next | 2560 / 640 | 512 / 10 | None | Max KV length up to 2048, without another graph policy |
+
+Only decode graphs with 64 or 128 physical rows qualify. Padding can increase
+the row count. Use `--cuda-graph-bs-decode 64 128` to capture both sizes.
+Keep the switch off for low cross-rank sharing. Packet checks preserve
+distinct inputs but cannot guarantee a speedup.
+
+At initialization the EP group agrees on extension support, eligible layers,
+layouts and capacities before symmetric allocation. An unavailable extension,
+unsupported device or disagreement retains the standard backend. Allocation
+and compilation errors still propagate. Each enabled capacity up to
+`SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK` reserves a workspace
+shared across layers of that layout before KV sizing. Weights are reused.
+Replaying the graph adds no host-side routing probe. Prefill, eager execution,
+in-buffer routing and expert-load recording use standard MegaMoE.
+
+### Stable V4 attention
+
+The independent `SGLANG_SAIL_V4_STABLE_C4=1` switch selects lower logical
+positions first for equal C4 scores and orders selected positions before
+page mapping. The kernel supports FP32 and BF16 scores with width up to
+9216 (including padded C4 pages), page size 64 and Top-512. Compatible M890P FlashMLA layouts use
+whole-query scheduling. Unsupported configurations retain the normal path.
+Use the same attention settings on both sides of a MegaMoE comparison.

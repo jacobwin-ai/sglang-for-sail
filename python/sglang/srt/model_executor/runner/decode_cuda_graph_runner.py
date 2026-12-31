@@ -51,8 +51,11 @@ from sglang.srt.layers.attention.base_attn_backend import (
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.attention.graph_variants import (
     DSV41_EARLY_VERIFY_VARIANTS,
+    EP8_SHORT,
+    EP8_STANDARD,
     AttentionGraphVariants,
     Dsv41CandidateGraphVariants,
+    SeqLenBucketGraphVariants,
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
@@ -456,6 +459,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self.max_bs = max(self.capture_bs)
         if KTRANSFORMERS_AVAILABLE:
             KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+        # Qwen EP8 reuses exact packets while CP rows are typically
+        # replicated. Select from host KV lengths, never from a replay counter.
+        # Respect any pre-existing attention policy and avoid extra graph
+        # captures when the collective EP8 startup check fell back.
+        if (
+            self.attention_graph_variants is None
+            and self.capture_forward_mode == ForwardMode.DECODE
+            and getattr(model_runner.model, "_qwen_ep8_sizes", None)
+        ):
+            self.attention_graph_variants = SeqLenBucketGraphVariants(
+                graph_limits=((EP8_SHORT, 2048),),
+                fallback_label=EP8_STANDARD,
+            )
+            self.attention_variant_sizes = frozenset(model_runner.model._qwen_ep8_sizes)
+
         # a target megakernel's verify variants, unless SGLang captures its own
         if (
             self.attention_graph_variants is None

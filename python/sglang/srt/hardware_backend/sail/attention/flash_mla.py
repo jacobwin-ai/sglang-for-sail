@@ -94,6 +94,57 @@ def get_mla_metadata(
     )
 
 
+def _prepare_v4_whole_rows(
+    meta, q, k_cache, indices, extra_cache, extra_indices, main_lengths, extra_lengths
+):
+    """SAIL FlashMLA v2.1, 39 SMs. Never split a query across CTAs.
+
+    The final row in each partition determines its key boundary. Build the
+    bounds with device operations so captured graphs update on every replay.
+    """
+    if meta.have_initialized:
+        return
+    batch = q.shape[0]
+    bounds = torch.arange(40, device=q.device, dtype=torch.int32)
+    bounds = bounds * batch // 39 if batch >= 39 else bounds.clamp_max(batch)
+    last = bounds[1:] - 1
+    main = (
+        indices.size(-1)
+        if main_lengths is None
+        else main_lengths.reshape(-1).index_select(0, last)
+    )
+    extra_width = None if extra_indices is None else extra_indices.size(-1)
+    end = main
+    if extra_width:
+        extra = (
+            extra_width
+            if extra_lengths is None
+            else extra_lengths.reshape(-1).index_select(0, last)
+        )
+        end = (main + 63) // 64 * 64 + extra
+    tiles = torch.zeros((39, 8), dtype=torch.int32, device=q.device)
+    tiles[:, 0] = bounds[:-1]
+    tiles[:, 2] = last
+    tiles[:, 3] = end
+    meta.config = FlashMLASchedMeta.Config(
+        b=batch,
+        s_q=1,
+        h_q=64,
+        page_block_size=k_cache.size(1),
+        h_k=k_cache.size(2),
+        causal=False,
+        is_fp8_kvcache=True,
+        qkv_fp8=False,
+        topk=indices.size(-1),
+        extra_page_block_size=None if extra_cache is None else extra_cache.size(1),
+        extra_topk=extra_width,
+        enable_batch_invariant=False,
+    )
+    meta.tile_scheduler_metadata = tiles
+    meta.num_splits = torch.arange(batch + 1, dtype=torch.int32, device=q.device)
+    meta.have_initialized = True
+
+
 @flashmla_kv_leaf_nvtx
 def flash_mla_with_kvcache(
     q: torch.Tensor,
@@ -172,6 +223,37 @@ def flash_mla_with_kvcache(
         th_nvtx_range_push(nvtx_message)
 
     try:
+        stable_kwargs = {}
+        if (
+            envs.SGLANG_SAIL_V4_STABLE_C4.get()
+            and indices is not None
+            and q.dtype == torch.bfloat16
+            and q.shape[-1] == 512
+            and is_fp8_kvcache
+            and not causal
+            and k_cache.size(-1) == 584
+            and (extra_k_cache is None or extra_k_cache.size(-1) == 584)
+            and isinstance(tile_scheduler_metadata, FlashMLASchedMeta)
+            and "enable_batch_invariant" in FlashMLASchedMeta.Config.__annotations__
+        ):
+            if (
+                q.shape[0] in (1, 2, 4, 8, 16, 32, 64, 128)
+                and q.shape[1:] == (1, 64, 512)
+                and torch.cuda.get_device_properties(q.device).multi_processor_count
+                == 39
+            ):
+                _prepare_v4_whole_rows(
+                    tile_scheduler_metadata,
+                    q,
+                    k_cache,
+                    indices,
+                    extra_k_cache,
+                    extra_indices_in_kvcache,
+                    topk_length,
+                    extra_topk_length,
+                )
+            else:
+                stable_kwargs["enable_batch_invariant"] = True
         out, softmax_lse = _flashmla.flash_mla_with_kvcache(
             q,
             k_cache,
@@ -189,6 +271,7 @@ def flash_mla_with_kvcache(
             extra_indices_in_kvcache=extra_indices_in_kvcache,
             topk_length=topk_length,
             extra_topk_length=extra_topk_length,
+            **stable_kwargs,
         )
     finally:
         if nvtx_pushed:

@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 
 DSA_DENSE = "dense"
 DSA_SPARSE = "sparse"
+EP8_SHORT = "ep8_short"
+EP8_STANDARD = "ep8_standard"
 
 
 class AttentionGraphVariants(Protocol):

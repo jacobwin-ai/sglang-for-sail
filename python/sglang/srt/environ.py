@@ -1779,6 +1779,10 @@ class Envs:
     )
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    # PPU0015 EP8/CP8 MXFP4 decode graphs with 64 or 128 rows.
+    SGLANG_OPT_DEEPGEMM_EP8_DECODE = EnvBool(False)
+    # Opt-in independently of the MoE implementation for matched comparisons.
+    SGLANG_SAIL_V4_STABLE_C4 = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels
